@@ -1935,3 +1935,18 @@ html.dark { --ink-faint:#9699a4; }
 .atlas-view-switch { flex-wrap:wrap; max-width:calc(100% - 24px); }
 .atlas-view-switch [data-map-mode="constellation"][aria-pressed="true"] { border-color:var(--arrow-accent-color,var(--ink)); background:color-mix(in srgb,var(--arrow-accent-color,var(--ink)) 12%,var(--surface)); }
 @media(max-width:700px){.atlas-view-switch{gap:4px}.atlas-view-switch button{padding:7px 8px;min-height:36px;}}
+
+/* Atlas Constellation review: compact controls and actual graph workspace. */
+.atlas-constellation .atlas-view-switch { top:70px;left:18px;right:18px;gap:4px;align-items:center;max-width:none; }
+.atlas-constellation .atlas-view-switch button { font-size:11px;padding:6px 9px;min-height:32px;border-radius:7px; }
+.atlas-constellation .atlas-focus-depth {font-size:11px;}
+.atlas-constellation .atlas-focus-depth select {font-size:11px;min-height:32px;padding:4px;}
+@media(min-width:761px) {
+  :root .app-shell .sidebar .filter {min-height:32px;padding:5px 8px;}
+  :root .app-shell .sidebar .filters {gap:0;}
+  :root .app-shell .sidebar .sidebar-section {padding-top:10px;}
+}
+@media(max-width:760px) {
+  .atlas-constellation .atlas-view-switch {top:70px;left:12px;right:12px;}
+  .atlas-constellation .atlas-view-switch button {min-height:44px;}
+}
