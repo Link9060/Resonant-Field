@@ -1950,3 +1950,10 @@ html.dark { --ink-faint:#9699a4; }
   .atlas-constellation .atlas-view-switch {top:70px;left:12px;right:12px;}
   .atlas-constellation .atlas-view-switch button {min-height:44px;}
 }
+
+.atlas-galaxy-bar{flex-basis:100%;display:flex;align-items:center;gap:9px;min-width:0;font-size:11px;color:var(--ink-muted);}
+.atlas-galaxy-bar[hidden],.atlas-galaxy-pager[hidden]{display:none!important;}
+.atlas-galaxy-bar [data-galaxy-crumb]{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:70%;}
+.atlas-galaxy-bar button:disabled{opacity:.36;cursor:default;}
+.atlas-galaxy-pager{display:flex;align-items:center;gap:8px;}
+.atlas-constellation #graph{touch-action:none;}

@@ -385,6 +385,7 @@ function isVisible(node, context = buildVisibilityContext()) {
 }
 
 function visibleNodes(context = buildVisibilityContext()) {
+  if(constellationEnabled&&!listMode&&!neighborhoodOnly) return galaxyScope(context);
   return nodes.filter(node => isVisible(node, context));
 }
 
@@ -421,11 +422,117 @@ let constellationColors = null;
 let constellationRootId=null;
 let constellationParents=new Map();
 let constellationBounds=null;
-let constellationYaw=0, constellationTick=0, constellationStretch=1;
+let constellationYaw=.35, constellationPitch=.28, constellationTick=0, constellationStretch=1;
+let galaxyPath=[], galaxyPage=0, galaxyTotal=0, galaxyCenter=null, galaxyRevision=-1;
+let galaxyDrag=null, galaxyVelocity={yaw:0,pitch:0}, galaxySprings=new Map(), galaxyFlight=null;
+const GALAXY_PAGE=24;
 let constellationPose=new Map(), constellationScreenNodes=new Map();
 let constellationPreviewIds=new Map();
 constellationPreviewIds.clear();
 function constellationSeed(id){let n=2166136261;for(const ch of String(id)){n=Math.imul(n^ch.charCodeAt(0),16777619);}return (n>>>0)/4294967296;}
+function galaxyScope(context) {
+  if(galaxyRevision!==graphRevision){
+    galaxyRevision=graphRevision;galaxyPath=galaxyPath.filter(id=>Boolean(getNode(id)));galaxyPage=0;galaxySprings.clear();galaxyFlight=null;
+  }
+  const match=n=>state.filters.has(n.type)&&(state.view!=='projects'||['project','collection'].includes(n.type))&&(state.view!=='recent'||n.recent>=8)&&(!state.query||isVisible(n,context));
+  const root=nodes.find(n=>n.sourceType==='field_root')||nodes.find(n=>n.id==='virtual:field:root')||null;
+  const focus=galaxyPath.length?getNode(galaxyPath[galaxyPath.length-1]):null;
+  galaxyCenter=state.query?null:focus||root;
+  let members=[];
+  if(state.query)members=nodes.filter(match);
+  else if(focus){
+    members=directChildren(focus.id,context);
+    // Leaf nodes retain their local scene; a cluster with no contains edges
+    // can still expose its actual linked knowledge.
+    if(!members.length)members=edges.filter(e=>e.a===focus.id||e.b===focus.id).map(e=>getNode(e.a===focus.id?e.b:e.a)).filter(Boolean);
+    members=members.filter(match);
+  }else {
+    const primary=nodes.filter(n=>['collection','project'].includes(n.type)&&n.id!==root?.id&&n.sourceType!=='virtual_cluster');
+    // Show workspace and its immediate collections; defer deeper task buckets.
+    const rootChildren=new Set(root?directChildren(root.id,context).map(n=>n.id):[]);
+    const primaryIds=new Set(primary.map(n=>n.id));
+    const parents=new Map();
+    for(const e of edges)if(e.type==='contains'&&!parents.has(e.b))parents.set(e.b,e.a);
+    members=primary.filter(n=>{
+      const parent=n.parentId||parents.get(n.id);
+      return !root||rootChildren.has(n.id)||rootChildren.has(parent)||!primaryIds.has(parent);
+    }).filter(match);
+    if(!members.length&&!root)members=nodes.filter(match);
+  }
+  members=[...new Map(members.filter(n=>n.id!==galaxyCenter?.id).map(n=>[n.id,n])).values()];
+  members.sort((a,b)=>Number(['collection','project'].includes(b.type))-Number(['collection','project'].includes(a.type))||String(a.title||a.id).localeCompare(String(b.title||b.id))||String(a.id).localeCompare(String(b.id)));
+  galaxyTotal=members.length;galaxyPage=Math.min(galaxyPage,Math.max(0,Math.ceil(galaxyTotal/GALAXY_PAGE)-1));
+  const page=members.slice(galaxyPage*GALAXY_PAGE,(galaxyPage+1)*GALAXY_PAGE);
+  if(galaxyCenter)return [galaxyCenter,...page];
+  return page;
+}
+function galaxyLayout(items,centerId,relationships) {
+  const positions=new Map(),parents=new Map();
+  const members=items.filter(n=>n.id!==centerId);
+  if(centerId)positions.set(centerId,{x:0,y:0,z:0});
+  const count=members.length;
+  // A spatial shell, not a flat ring. A deterministic spiral distributes
+  // points over the sphere; small variation gives every cluster character.
+  members.forEach((n,i)=>{
+    const u=1-2*(i+.5)/Math.max(1,count);
+    const angle=i*2.399963229728653+.45;
+    const r=(count<=7?220:250)*( .88+constellationSeed(n.id)*.24);
+    const a=Math.sqrt(Math.max(0,1-u*u));
+    positions.set(n.id,{x:r*a*Math.cos(angle),y:r*u,z:r*a*Math.sin(angle)});
+  });
+  const ids=new Set(items.map(n=>n.id));
+  for(const e of relationships)if(e.type==='contains'&&ids.has(e.a)&&ids.has(e.b)&&!parents.has(e.b))parents.set(e.b,e.a);
+  return {positions,parents,rootId:centerId};
+}
+function galaxyReduced(){
+  const d=document.documentElement.dataset;
+  return d.arrowMotion==='reduce'||(d.arrowMotion!=='full'&&matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+function galaxyNavigationUI(){
+  if(!galaxyBar)return;
+  galaxyBar.hidden=!constellationEnabled||listMode;
+  const title=galaxyPath.map(id=>getNode(id)?.title||'Collection').join(' / ');
+  const crumb=title?'My Field / '+title:'My Field / Overview';
+  if(galaxyCrumb.textContent!==crumb)galaxyCrumb.textContent=crumb;
+  galaxyBack.disabled=!galaxyPath.length;
+  const pages=Math.max(1,Math.ceil(galaxyTotal/GALAXY_PAGE));
+  galaxyPager.hidden=pages<=1;
+  galaxyPrev.disabled=galaxyPage===0;galaxyNext.disabled=galaxyPage>=pages-1;
+  const label=(galaxyPage+1)+' / '+pages;if(galaxyPageLabel.textContent!==label)galaxyPageLabel.textContent=label;
+}
+function galaxyClearInspector(){
+  state.selected=null;state.hovered=null;state.expandedGroups.clear();
+  const inspector=document.querySelector('#inspector');
+  inspector.classList.remove('open');
+  inspector.innerHTML='<div class="empty-state"><div class="empty-icon">✦</div><h2>Select a node</h2><p>Open anything in Atlas to inspect its content and relationships.</p></div>';
+}
+function galaxyNavigate(node){
+  if(!node)return;
+  const children=directChildren(node.id);
+  if(!children.length&&!['collection','project'].includes(node.type)){
+    selectNode(node.id);fitGraph();return;
+  }
+  if(node.id===galaxyCenter?.id){selectNode(node.id);fitGraph();return;}
+  const from=constellationScreenNodes.get(node.id);
+  if(node.sourceType==='field_root'){galaxyPath=[];}
+  else if(galaxyPath.includes(node.id)){galaxyPath=galaxyPath.slice(0,galaxyPath.indexOf(node.id)+1);}
+  else galaxyPath.push(node.id);
+  galaxyClearInspector();neighborhoodOnly=false;navigation.querySelector('#atlas-neighborhood').setAttribute('aria-pressed','false');
+  if(state.query){state.query='';document.querySelector('#searchInput').value='';}
+  galaxyPage=0;galaxySprings.clear();galaxyVelocity={yaw:0,pitch:0};constellationKey='';galaxyFlight=null;
+  stopRevealAnimation();updateStats();fitGraph();
+  if(!galaxyReduced()){
+    const target={scale:state.scale,x:state.offsetX,y:state.offsetY};
+    galaxyFlight={start:performance.now(),duration:530,target,from:{scale:target.scale*.42,x:from?from.x-width/2:target.x,y:from?from.y-height/2:target.y}};
+    render();
+  }
+}
+function galaxyGoBack(){
+  if(!galaxyPath.length){selectNode(null);return;}
+  galaxyPath.pop();galaxyPage=0;galaxyClearInspector();galaxySprings.clear();galaxyFlight=null;constellationKey='';
+  stopRevealAnimation();updateStats();fitGraph();
+}
+
 function constellationStyle() {
   const d = document.documentElement.dataset;
   if(d.arrowExperience === 'quiet' || d.arrowAdapt === 'haven') return 'quiet';
@@ -457,15 +564,15 @@ function constellationRefresh() {
   render();
 }
 function scheduleConstellationFrame() {
-  if(!constellationMotion() || state.animation) {
+  if((!constellationMotion()&&!galaxyFlight) || state.animation) {
     if(constellationFrame) cancelAnimationFrame(constellationFrame);
     constellationFrame=0; return;
   }
   if(constellationFrame) return;
   constellationFrame=requestAnimationFrame(now=>{
     constellationFrame=0;
-    if(!constellationMotion() || state.animation) return;
-    if(now-constellationLastFrame>=32 && !state.dragging) {
+    if((!constellationMotion()&&!galaxyFlight) || state.animation) return;
+    if(now-constellationLastFrame>=16 && !state.dragging) {
       constellationLastFrame=now; render(now);
     } else scheduleConstellationFrame();
   });
@@ -540,52 +647,61 @@ function buildConstellationLayout(items, relationships) {
 function prepareConstellation(items) {
   constellationVisibleCount=items.length;
   if(!constellationEnabled) return;
-  const key=JSON.stringify([graphRevision,items.map(n=>n.id).sort()]);
+  const key=JSON.stringify([graphRevision,galaxyCenter?.id,neighborhoodOnly,items.map(n=>n.id).sort()]);
   if(key===constellationKey) return;
   constellationKey=key;
-  const layout=buildConstellationLayout(items,edges);
+  const layout=!neighborhoodOnly?galaxyLayout(items,galaxyCenter?.id||null,edges):buildConstellationLayout(items,edges);
   constellationLayout=layout.positions;constellationParents=layout.parents;constellationRootId=layout.rootId;
   for(const id of constellationPose.keys())if(!constellationLayout.has(id))constellationPose.delete(id);
 }
 function constellationPosition(n) {
   return constellationEnabled && !n._atlasProjected ? (constellationPose.get(n.id)||constellationLayout.get(n.id)||n) : n;
 }
-function projectConstellationPoint(p,yaw,stretch){
-  const z=p.z||0, c=Math.cos(yaw),s=Math.sin(yaw), pitch=.14;
-  const x=p.x*c+z*s, depth=-p.x*s+z*c;
-  const y=p.y*Math.cos(pitch)-depth*Math.sin(pitch);
-  const d=p.y*Math.sin(pitch)+depth*Math.cos(pitch);
-  const k=1100/Math.max(650,1100-d);
+function projectConstellationPoint(p,yaw,stretch,pitch=constellationPitch){
+  const z=p.z||0,c=Math.cos(yaw),s=Math.sin(yaw);
+  const x=p.x*c+z*s,depth=-p.x*s+z*c;
+  const y=p.y*Math.cos(pitch)-depth*Math.sin(pitch),d=p.y*Math.sin(pitch)+depth*Math.cos(pitch);
+  const k=780/Math.max(400,780-d);
   return {x:x*k*stretch,y:y*k,depth:d,perspective:k};
 }
+function galaxyStepSpring(p,dt,targetX=0,targetY=0){
+  p.vx+=(targetX-p.x)*36*dt;p.vy+=(targetY-p.y)*36*dt;
+  const damp=Math.exp(-7*dt);p.vx*=damp;p.vy*=damp;
+  p.x+=p.vx*dt;p.y+=p.vy*dt;
+  if(Math.hypot(p.x,p.y,p.vx,p.vy)<.08)p.x=p.y=p.vx=p.vy=0;
+  return p;
+}
 function updateConstellationPose(now,items){
-  const dt=constellationTick?Math.min(.065,Math.max(0,(now-constellationTick)/1000)):0;
+  const dt=constellationTick?Math.min(.04,Math.max(0,(now-constellationTick)/1000)):0;
   constellationTick=now;
   const moving=constellationMotion();
-  // A slow 3D sweep rather than chasing targets around a complete revolution.
-  // Freeze yaw while pointing near a node, selecting, dragging, or revealing.
-  const near=constellationPointer&&[...constellationScreenNodes.values()].some(p=>Math.hypot(p.x-constellationPointer.x,p.y-constellationPointer.y)<32);
-  if(moving&&!near&&!state.hovered&&!state.selected&&!state.dragging&&!state.animation)constellationYaw+=dt*(constellationStyle()==='pulse'?.19:.11);
-  const yaw=moving?Math.sin(constellationYaw)*.65:0;
-  const reach=constellationStyle()==='pulse'?120:100;
-  const poses=new Map();
+  const near=constellationPointer&&[...constellationScreenNodes.values()].some(p=>Math.hypot(p.x-constellationPointer.x,p.y-constellationPointer.y)<36);
+  if(galaxyFlight){
+    const f=galaxyFlight,t=Math.min(1,(now-f.start)/f.duration),e=1-Math.pow(1-t,3);
+    state.scale=f.from.scale+(f.target.scale-f.from.scale)*e;
+    state.offsetX=f.from.x+(f.target.x-f.from.x)*e;state.offsetY=f.from.y+(f.target.y-f.from.y)*e;
+    if(t>=1){galaxyFlight=null;updateZoom();}
+  }
+  if(moving&&!galaxyDrag){
+    const inertial=Math.hypot(galaxyVelocity.yaw,galaxyVelocity.pitch)>.01;
+    if(inertial){constellationYaw+=galaxyVelocity.yaw*dt;constellationPitch+=galaxyVelocity.pitch*dt;const f=Math.exp(-2.9*dt);galaxyVelocity.yaw*=f;galaxyVelocity.pitch*=f;}
+    else if(!near&&!state.hovered&&!state.selected&&!state.animation&&!galaxyFlight)constellationYaw+=dt*(constellationStyle()==='pulse'?.24:.13);
+  }else if(!moving&&!galaxyDrag){galaxyVelocity={yaw:0,pitch:0};}
+  constellationPitch=Math.max(-1.48,Math.min(1.48,constellationPitch));
+  const poses=new Map(),scale=Math.max(.035,state.scale);
+  const grabbed=galaxyDrag?.mode==='grab'?galaxyDrag.id:null;
+  const linked=new Set(grabbed?edges.filter(e=>e.a===grabbed||e.b===grabbed).map(e=>e.a===grabbed?e.b:e.a):[]);
+  const anchor=grabbed?galaxySprings.get(grabbed):null;
   for(const node of items){
     const p=constellationLayout.get(node.id);if(!p)continue;
-    const v=projectConstellationPoint(p,yaw,constellationStretch);
-    const prev=constellationPose.get(node.id);
-    let ox=prev?.ox||0,oy=prev?.oy||0;
-    if(!moving){ox=0;oy=0;}else if(!state.dragging&&!state.animation){
-      let tx=0,ty=0;
-      if(constellationPointer&&node.id!==constellationRootId&&node.id!==state.selected&&node.id!==state.hovered){
-        const bx=width/2+state.offsetX+v.x*state.scale,by=height/2+state.offsetY+v.y*state.scale;
-        const dx=bx-constellationPointer.x,dy=by-constellationPointer.y,d=Math.hypot(dx,dy);
-        // Never repel the actual target or nearby targets under the pointer.
-        if(d>36&&d<reach){const f=16*Math.sin(Math.PI*(d-36)/(reach-36));tx=dx/d*f;ty=dy/d*f;}
-      }
-      if(!near||node.id!==state.hovered){const k=1-Math.exp(-dt*10);ox+=(tx-ox)*k;oy+=(ty-oy)*k;}
+    const v=projectConstellationPoint(p,constellationYaw,constellationStretch);
+    let spring=galaxySprings.get(node.id);
+    if(!spring){spring={x:0,y:0,vx:0,vy:0};galaxySprings.set(node.id,spring);}
+    if(node.id!==grabbed){
+      if(!moving){spring.x=spring.y=spring.vx=spring.vy=0;}
+      else galaxyStepSpring(spring,dt,linked.has(node.id)&&node.id!==constellationRootId?(anchor?.x||0)*.17:0,linked.has(node.id)&&node.id!==constellationRootId?(anchor?.y||0)*.17:0);
     }
-    const scale=Math.max(.035,state.scale);
-    poses.set(node.id,{...v,x:v.x+ox/scale,y:v.y+oy/scale,ox,oy});
+    poses.set(node.id,{...v,x:v.x+spring.x/scale,y:v.y+spring.y/scale});
   }
   constellationPose=poses;
 }
@@ -750,6 +866,12 @@ const navigation = document.createElement('div'); navigation.className='atlas-vi
 navigation.innerHTML = '<button type="button" aria-pressed="true" data-map-mode="constellation">Constellation</button><button type="button" aria-pressed="false" data-map-mode="graph">Map</button><button type="button" aria-pressed="false" data-map-mode="list">List</button><button type="button" id="atlas-neighborhood" aria-pressed="false">Focus connections</button><label class="atlas-focus-depth">Depth<select id="atlas-depth" aria-label="Connection depth"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label><button type="button" id="atlas-back">Clear selection</button>';
 document.querySelector('.graph-toolbar').after(navigation);
 document.querySelector('.graph-shell').classList.add('atlas-constellation');
+const galaxyBar=document.createElement('div');galaxyBar.className='atlas-galaxy-bar';
+galaxyBar.innerHTML='<button type="button" aria-label="Back to parent cluster" data-galaxy-back>‹ Back</button><span data-galaxy-crumb aria-live="polite"></span><span class="atlas-galaxy-pager" hidden><button type="button" data-galaxy-prev aria-label="Previous items">‹</button><span data-galaxy-page></span><button type="button" data-galaxy-next aria-label="Next items">›</button></span>';
+navigation.append(galaxyBar);
+const galaxyBack=galaxyBar.querySelector('[data-galaxy-back]'),galaxyCrumb=galaxyBar.querySelector('[data-galaxy-crumb]'),galaxyPager=galaxyBar.querySelector('.atlas-galaxy-pager'),galaxyPrev=galaxyBar.querySelector('[data-galaxy-prev]'),galaxyNext=galaxyBar.querySelector('[data-galaxy-next]'),galaxyPageLabel=galaxyBar.querySelector('[data-galaxy-page]');
+galaxyBack.onclick=galaxyGoBack;
+for(const [button,delta] of [[galaxyPrev,-1],[galaxyNext,1]])button.onclick=()=>{galaxyPage+=delta;galaxyClearInspector();galaxySprings.clear();galaxyFlight=null;constellationKey='';updateStats();fitGraph();};
 function renderKnowledgeList() {
   if (!listMode) return;
   const query=state.query.toLowerCase();
@@ -768,22 +890,22 @@ function renderKnowledgeList() {
   const pager=document.createElement('div');pager.className='atlas-list-pagination';
   for(const [text,delta] of [['Previous',-1],['Next',1]]) {const b=document.createElement('button');b.textContent=text;b.disabled=delta<0?listPage===0:(listPage+1)*pageSize>=matches.length;b.onclick=()=>{listPage+=delta;renderKnowledgeList();graphList.scrollTop=0;};pager.append(b);}graphList.append(pager);
 }
-navigation.querySelectorAll('[data-map-mode]').forEach(button=>button.onclick=()=>{listMode=button.dataset.mapMode==='list';constellationEnabled=button.dataset.mapMode==='constellation';canvas.hidden=listMode;graphList.hidden=!listMode;document.querySelector('.graph-shell').classList.toggle('atlas-constellation',constellationEnabled);navigation.querySelectorAll('[data-map-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));hideHoverCard();renderKnowledgeList();if(!listMode)fitGraph();else scheduleConstellationFrame();});
+navigation.querySelectorAll('[data-map-mode]').forEach(button=>button.onclick=()=>{listMode=button.dataset.mapMode==='list';constellationEnabled=button.dataset.mapMode==='constellation';canvas.hidden=listMode;graphList.hidden=!listMode;document.querySelector('.graph-shell').classList.toggle('atlas-constellation',constellationEnabled);navigation.querySelectorAll('[data-map-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));hideHoverCard();renderKnowledgeList();galaxyNavigationUI();if(!listMode)fitGraph();else scheduleConstellationFrame();});
 navigation.querySelector('#atlas-neighborhood').onclick=event=>{neighborhoodOnly=!neighborhoodOnly;event.currentTarget.setAttribute('aria-pressed',String(neighborhoodOnly));fitGraph();};
 navigation.querySelector('#atlas-back').onclick=()=>{neighborhoodOnly=false;navigation.querySelector('#atlas-neighborhood').setAttribute('aria-pressed','false');selectNode(null);};
 navigation.querySelector('#atlas-depth').onchange=event=>{focusDepth=Number(event.target.value);if(state.selected){neighborhoodOnly=true;navigation.querySelector('#atlas-neighborhood').setAttribute('aria-pressed','true');fitGraph();}};
 canvas.tabIndex=0;canvas.dataset.arrowEscapeLocal='true';canvas.setAttribute('aria-label','Knowledge map. Arrow keys pan, plus and minus zoom, Home fits, Escape clears selection.');canvas.style.touchAction='none';
 const touchPoints=new Map();let touchDistance=0;let touchCenter=null;let multiTouch=false;
-canvas.addEventListener('pointerdown',event=>{if(event.pointerType==='mouse')return;event.preventDefault();canvas.setPointerCapture(event.pointerId);touchPoints.set(event.pointerId,{x:event.clientX,y:event.clientY,startX:event.clientX,startY:event.clientY});if(touchPoints.size>1)multiTouch=true;touchDistance=0;touchCenter=null;});
+canvas.addEventListener('pointerdown',event=>{if(constellationEnabled||event.pointerType==='mouse')return;event.preventDefault();canvas.setPointerCapture(event.pointerId);touchPoints.set(event.pointerId,{x:event.clientX,y:event.clientY,startX:event.clientX,startY:event.clientY});if(touchPoints.size>1)multiTouch=true;touchDistance=0;touchCenter=null;});
 canvas.addEventListener('pointermove',event=>{
-  if(!touchPoints.has(event.pointerId))return;const previous=touchPoints.get(event.pointerId);touchPoints.set(event.pointerId,{...previous,x:event.clientX,y:event.clientY});const points=[...touchPoints.values()];
+  if(constellationEnabled||!touchPoints.has(event.pointerId))return;const previous=touchPoints.get(event.pointerId);touchPoints.set(event.pointerId,{...previous,x:event.clientX,y:event.clientY});const points=[...touchPoints.values()];
   if(points.length===1){state.offsetX+=event.clientX-previous.x;state.offsetY+=event.clientY-previous.y;render();return;}
   const rect=canvas.getBoundingClientRect();const distance=Math.hypot(points[0].x-points[1].x,points[0].y-points[1].y);const center={x:(points[0].x+points[1].x)/2-rect.left,y:(points[0].y+points[1].y)/2-rect.top};
   if(touchDistance&&touchCenter){const before=screenToWorld(touchCenter.x,touchCenter.y);state.scale=Math.max(.1,Math.min(4,state.scale*distance/touchDistance));state.offsetX=center.x-width/2-before.x*state.scale;state.offsetY=center.y-height/2-before.y*state.scale;updateZoom();render();}touchDistance=distance;touchCenter=center;
 });
-const endTouch=event=>{const p=touchPoints.get(event.pointerId);if(p&&!multiTouch&&touchPoints.size===1&&Math.hypot(p.x-p.startX,p.y-p.startY)<8){const r=canvas.getBoundingClientRect();const hit=hitTest(p.x-r.left,p.y-r.top);if(hit)selectNode(hit.id);}touchPoints.delete(event.pointerId);if(!touchPoints.size)multiTouch=false;touchDistance=0;touchCenter=null;};
+const endTouch=event=>{if(constellationEnabled)return;const p=touchPoints.get(event.pointerId);if(p&&!multiTouch&&touchPoints.size===1&&Math.hypot(p.x-p.startX,p.y-p.startY)<8){const r=canvas.getBoundingClientRect();const hit=hitTest(p.x-r.left,p.y-r.top);if(hit)selectNode(hit.id);}touchPoints.delete(event.pointerId);if(!touchPoints.size)multiTouch=false;touchDistance=0;touchCenter=null;};
 canvas.addEventListener('pointerup',endTouch);canvas.addEventListener('pointercancel',event=>{touchPoints.delete(event.pointerId);if(!touchPoints.size)multiTouch=false;touchDistance=0;touchCenter=null;});
-canvas.addEventListener('keydown',event=>{if(event.key==='Escape'){selectNode(null);return;}const delta=event.shiftKey?80:35;if(event.key==='ArrowLeft')state.offsetX+=delta;else if(event.key==='ArrowRight')state.offsetX-=delta;else if(event.key==='ArrowUp')state.offsetY+=delta;else if(event.key==='ArrowDown')state.offsetY-=delta;else if(event.key==='+'||event.key==='=')state.scale=Math.min(4,state.scale*1.15);else if(event.key==='-')state.scale=Math.max(.1,state.scale/1.15);else if(event.key==='Home'){fitGraph();return;}else return;event.preventDefault();updateZoom();render();});
+canvas.addEventListener('keydown',event=>{if(event.key==='Escape'){if(constellationEnabled&&galaxyPath.length&&!state.selected)galaxyGoBack();else selectNode(null);return;}const delta=event.shiftKey?80:35;if(event.key==='ArrowLeft')state.offsetX+=delta;else if(event.key==='ArrowRight')state.offsetX-=delta;else if(event.key==='ArrowUp')state.offsetY+=delta;else if(event.key==='ArrowDown')state.offsetY-=delta;else if(event.key==='+'||event.key==='=')state.scale=Math.min(4,state.scale*1.15);else if(event.key==='-')state.scale=Math.max(.1,state.scale/1.15);else if(event.key==='Home'){fitGraph();return;}else return;event.preventDefault();updateZoom();render();});
 
 function render(now = performance.now()) {
   ctx.clearRect(0,0,width,height);
@@ -792,6 +914,7 @@ function render(now = performance.now()) {
   if(neighborhoodOnly&&state.selected){const scope=selectedNeighborhood();currentlyVisible=currentlyVisible.filter(n=>scope.has(n.id));}
   prepareConstellation(currentlyVisible);
   if(constellationEnabled){
+    galaxyNavigationUI();
     constellationBounds=constellationViewport();
     updateConstellationPose(now,currentlyVisible);
     const b=constellationBounds;ctx.save();ctx.beginPath();ctx.rect(b.left,b.top,Math.max(0,b.right-b.left),Math.max(0,b.bottom-b.top));ctx.clip();
@@ -818,7 +941,7 @@ function render(now = performance.now()) {
     const selectedEdge = Boolean(focusId && (edge.a === focusId || edge.b === focusId));
     const dimmed = Boolean(focusId && !selectedEdge);
     const treeEdge=constellationParents.get(edge.b)===edge.a;
-    if(constellationEnabled&&!treeEdge&&!selectedEdge)continue;
+    if(constellationEnabled&&!treeEdge&&!selectedEdge&&neighborhoodOnly)continue;
     ctx.beginPath();
     const style=constellationEnabled?constellationStyle():'core';
     constellationPath(a,b,style);
@@ -842,7 +965,7 @@ function render(now = performance.now()) {
     const visual = animatedNodeState(node, now);
     if (visual.alpha <= 0) continue;
     if(constellationEnabled)constellationScreenNodes.set(node.id,{...worldToScreen(visual),alpha:visual.alpha});
-    drawNode(node, !(state.selected || state.hovered) || neighborhood.has(node.id), visual, labelIds.has(node.id), visibilityContext);
+    drawNode(node, constellationEnabled&&!state.selected||!(state.selected || state.hovered) || neighborhood.has(node.id), visual, labelIds.has(node.id), visibilityContext);
   }
 
   if(constellationEnabled)ctx.restore();
@@ -1178,7 +1301,7 @@ function hitTest(x,y) {
   for (const node of visible) {
     const visual=animatedNodeState(node,performance.now());if(visual.alpha<.35)continue;
     const p = constellationEnabled?constellationScreenNodes.get(node.id):worldToScreen(visual);
-    if(!p||p.alpha<.35)continue;
+    if(!p||(constellationEnabled&&p.alpha<.35))continue;
     const r = Math.max(15,(constellationEnabled&&node.id===constellationRootId?15:nodeRadius(node)) + 8);
     const distance=(x-p.x)**2+(y-p.y)**2;
     if(distance<=r*r&&distance<best){nearest=node;best=distance;}
@@ -1434,7 +1557,7 @@ function updateStats() {
   document.querySelector('#edgeCount').textContent = countEdges;
   document.querySelector('#clusterCount').textContent = clusters.size;
   document.querySelector('#viewTitle').textContent =
-    state.query ? `Results for “${state.query}”` :
+    constellationEnabled&&galaxyPath.length&&!state.query ? (galaxyCenter?.title||'Cluster') : state.query ? `Results for “${state.query}”` :
     state.view === 'projects' ? 'Project anchors' :
     state.view === 'recent' ? 'Recently active knowledge' : 'Everything connected';
 }
@@ -1456,12 +1579,12 @@ function fitGraph() {
     const b=constellationViewport();constellationBounds=b;
     constellationStretch=Math.max(1,Math.min(1.95,(b.right-b.left)/Math.max(100,b.bottom-b.top)*.83));
     const raw=visible.map(n=>constellationLayout.get(n.id)||n);
-    const points=[-.65,0,.65].flatMap(yaw=>raw.map(p=>projectConstellationPoint(p,yaw,constellationStretch)));
+    const points=Array.from({length:12},(_,i)=>i*Math.PI/6).flatMap(yaw=>[-1.2,0,1.2].flatMap(pitch=>raw.map(p=>projectConstellationPoint(p,yaw,constellationStretch,pitch))));
     const minX=Math.min(...points.map(p=>p.x)),maxX=Math.max(...points.map(p=>p.x));
     const minY=Math.min(...points.map(p=>p.y)),maxY=Math.max(...points.map(p=>p.y));
     const cx=constellationRootId?0:(minX+maxX)/2,cy=constellationRootId?0:(minY+maxY)/2;
     const dx=Math.max(70,Math.abs(minX-cx),Math.abs(maxX-cx)),dy=Math.max(70,Math.abs(minY-cy),Math.abs(maxY-cy));
-    const px=Math.min(68,(b.right-b.left)*.12),py=Math.min(35,(b.bottom-b.top)*.10);
+    const px=Math.min(64,(b.right-b.left)*.11),py=Math.min(42,(b.bottom-b.top)*.11);
     state.scale=Math.max(.035,Math.min(2.4,((b.right-b.left)/2-px)/dx,((b.bottom-b.top)/2-py)/dy));
     state.offsetX=(b.left+b.right)/2-width/2-cx*state.scale;
     state.offsetY=(b.top+b.bottom)/2-height/2-cy*state.scale;
@@ -1750,6 +1873,7 @@ canvas.addEventListener('mousemove', e => {
   const rect = canvas.getBoundingClientRect();
   const x=e.clientX-rect.left, y=e.clientY-rect.top;
   constellationPointer={x,y};
+  if(constellationEnabled&&galaxyDrag)return;
   if (state.dragging) {
     state.offsetX = state.dragStart.ox + (x-state.dragStart.x);
     state.offsetY = state.dragStart.oy + (y-state.dragStart.y);
@@ -1764,6 +1888,7 @@ canvas.addEventListener('mousemove', e => {
 });
 
 canvas.addEventListener('mousedown', e => {
+  if(constellationEnabled)return;
   const rect=canvas.getBoundingClientRect();
   const x=e.clientX-rect.left, y=e.clientY-rect.top;
   const hit=hitTest(x,y);
@@ -1778,6 +1903,7 @@ addEventListener('mouseup', () => { state.dragging=false; canvas.classList.remov
 
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
+  galaxyFlight=null;
   const rect=canvas.getBoundingClientRect();
   const mx=e.clientX-rect.left, my=e.clientY-rect.top;
   const before=screenToWorld(mx,my);
@@ -1791,10 +1917,59 @@ canvas.addEventListener('wheel', e => {
 canvas.addEventListener('mouseleave', () => { constellationPointer=null; hideHoverCard(); if (!state.dragging) { state.hovered=null; render(); } });
 
 canvas.addEventListener('dblclick', e => {
+  if(constellationEnabled)return;
   const rect = canvas.getBoundingClientRect();
   const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top);
   if (hit) focusNode(hit);
 });
+
+// Pointer capture keeps the drag alive outside the canvas. A click is
+// resolved only on release so grabbing a category never opens it accidentally.
+const galaxyTouches=new Map();
+function galaxyPointerPosition(e){const r=canvas.getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top};}
+canvas.addEventListener('pointerdown',e=>{
+  if(!constellationEnabled||e.button!==0&&e.pointerType==='mouse')return;
+  const p=galaxyPointerPosition(e);if(!constellationInside(p.x,p.y))return;
+  e.preventDefault();canvas.setPointerCapture(e.pointerId);canvas.focus({preventScroll:true});
+  galaxyTouches.set(e.pointerId,p);
+  if(galaxyTouches.size>1){if(galaxyDrag)galaxyDrag.moved=true;return;}
+  galaxyFlight=null;galaxyVelocity={yaw:0,pitch:0};
+  const hit=hitTest(p.x,p.y);
+  galaxyDrag={pointer:e.pointerId,id:hit?.id||null,mode:e.shiftKey?'pan':hit&&hit.id!==constellationRootId?'grab':'rotate',start:p,last:p,stamp:performance.now(),moved:false};
+  hideHoverCard();state.hovered=null;render();
+});
+canvas.addEventListener('pointermove',e=>{
+  if(!constellationEnabled)return;
+  const p=galaxyPointerPosition(e);constellationPointer=p;
+  if(!galaxyTouches.has(e.pointerId))return;
+  const previous=galaxyTouches.get(e.pointerId);
+  const other=[...galaxyTouches].find(([id])=>id!==e.pointerId)?.[1];
+  galaxyTouches.set(e.pointerId,p);
+  if(other){const old=Math.hypot(previous.x-other.x,previous.y-other.y),next=Math.hypot(p.x-other.x,p.y-other.y);if(old>5){state.scale=Math.max(.08,Math.min(4,state.scale*next/old));updateZoom();}if(galaxyDrag)galaxyDrag.moved=true;render();return;}
+  const d=galaxyDrag;if(!d||d.pointer!==e.pointerId)return;
+  const dx=p.x-d.last.x,dy=p.y-d.last.y,now=performance.now(),dt=Math.max(.012,(now-d.stamp)/1000);
+  if(Math.hypot(p.x-d.start.x,p.y-d.start.y)>5)d.moved=true;
+  d.last=p;d.stamp=now;if(!d.moved)return;
+  if(d.mode==='grab'){
+    const q=galaxySprings.get(d.id)||{x:0,y:0,vx:0,vy:0};
+    q.x+=dx;q.y+=dy;q.vx=Math.max(-1800,Math.min(1800,dx/dt));q.vy=Math.max(-1800,Math.min(1800,dy/dt));galaxySprings.set(d.id,q);
+  }else if(d.mode==='pan'){state.offsetX+=dx;state.offsetY+=dy;}
+  else {constellationYaw+=dx*.009;constellationPitch+=dy*.007;galaxyVelocity.yaw=Math.max(-5,Math.min(5,dx*.009/dt));galaxyVelocity.pitch=Math.max(-4,Math.min(4,dy*.007/dt));}
+  canvas.classList.add('dragging');render();
+});
+function galaxyEndPointer(e,cancelled=false){
+  if(!constellationEnabled||!galaxyTouches.has(e.pointerId))return;
+  galaxyTouches.delete(e.pointerId);
+  if(galaxyTouches.size){if(galaxyDrag)galaxyDrag.moved=true;return;}
+  const d=galaxyDrag;galaxyDrag=null;canvas.classList.remove('dragging');
+  if(!d)return;
+  if(cancelled||performance.now()-d.stamp>110){galaxyVelocity={yaw:0,pitch:0};const q=galaxySprings.get(d.id);if(q)q.vx=q.vy=0;}
+  if(!cancelled&&!d.moved&&d.id){galaxyNavigate(getNode(d.id));return;}
+  render();
+}
+canvas.addEventListener('pointerup',e=>galaxyEndPointer(e));
+canvas.addEventListener('pointercancel',e=>galaxyEndPointer(e,true));
+canvas.addEventListener('lostpointercapture',e=>galaxyEndPointer(e,true));
 
 const systemTheme = matchMedia('(prefers-color-scheme: dark)');
 systemTheme.addEventListener?.('change', event => {
@@ -1816,7 +1991,7 @@ function applyRouteState({ fit = true } = {}) {
   }
 
   if (nodeId && getNode(nodeId)) {
-    selectNode(nodeId);
+    if(constellationEnabled&&!state.query){const n=getNode(nodeId);if(['collection','project'].includes(n.type)){galaxyNavigate(n);}else{const parent=n.parentId||edges.find(e=>e.type==='contains'&&e.b===n.id)?.a;if(parent&&getNode(parent)){galaxyPath=[parent];galaxyPage=0;}selectNode(nodeId);fitGraph();}}else selectNode(nodeId);
     handled = true;
   }
 
