@@ -1930,3 +1930,8 @@ html.dark { --ink-faint:#9699a4; }
   --surface-raised:color-mix(in srgb,var(--arrow-adapt-primary,#73849c) 13%,#29313b);
   --border:color-mix(in srgb,var(--arrow-adapt-primary,#73849c) 26%,#414954);
 }
+
+/* Beta Constellation layout selector: preserve all existing map controls. */
+.atlas-view-switch { flex-wrap:wrap; max-width:calc(100% - 24px); }
+.atlas-view-switch [data-map-mode="constellation"][aria-pressed="true"] { border-color:var(--arrow-accent-color,var(--ink)); background:color-mix(in srgb,var(--arrow-accent-color,var(--ink)) 12%,var(--surface)); }
+@media(max-width:700px){.atlas-view-switch{gap:4px}.atlas-view-switch button{padding:7px 8px;min-height:36px;}}
