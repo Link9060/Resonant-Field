@@ -338,6 +338,7 @@ function buildVisibilityContext() {
     previewByParent.set(parentId, new Set(preview));
   }
 
+  constellationPreviewIds=new Map([...previewByParent].map(([id,set])=>[id,new Set([...set].slice(0,8))]));
   return { childrenByParent, previewByParent };
 }
 
@@ -358,8 +359,11 @@ function isVisible(node, context = buildVisibilityContext()) {
 
   if (!state.query && node.parentId && isLargeGroupId(node.parentId, context)) {
     if (state.selected !== node.id) {
-      if (!state.expandedGroups.has(node.parentId)) return false;
-      if (!context.previewByParent.get(node.parentId)?.has(node.id)) return false;
+      const expanded=state.expandedGroups.has(node.parentId);
+      if (!expanded && !constellationEnabled) return false;
+      const preview=context.previewByParent.get(node.parentId);
+      if (!preview?.has(node.id)) return false;
+      if(constellationEnabled&&!expanded&&!constellationPreviewIds.get(node.parentId)?.has(node.id))return false;
     }
   }
 
@@ -368,7 +372,7 @@ function isVisible(node, context = buildVisibilityContext()) {
     state.scale < node.lodMinScale &&
     !state.query &&
     state.selected !== node.id &&
-    !state.expandedGroups.has(node.parentId)
+    !state.expandedGroups.has(node.parentId) && !constellationEnabled
   ) return false;
 
   if (state.query) {
@@ -417,6 +421,11 @@ let constellationColors = null;
 let constellationRootId=null;
 let constellationParents=new Map();
 let constellationBounds=null;
+let constellationYaw=0, constellationTick=0, constellationStretch=1;
+let constellationPose=new Map(), constellationScreenNodes=new Map();
+let constellationPreviewIds=new Map();
+constellationPreviewIds.clear();
+function constellationSeed(id){let n=2166136261;for(const ch of String(id)){n=Math.imul(n^ch.charCodeAt(0),16777619);}return (n>>>0)/4294967296;}
 function constellationStyle() {
   const d = document.documentElement.dataset;
   if(d.arrowExperience === 'quiet' || d.arrowAdapt === 'haven') return 'quiet';
@@ -438,7 +447,7 @@ function constellationPalette() {
 }
 function constellationMotion() {
   const d = document.documentElement.dataset;
-  return constellationEnabled && !listMode && !document.hidden && width>0 && height>0 && Boolean(state.hovered || state.selected) &&
+  return constellationEnabled && !listMode && !document.hidden && width>0 && height>0 &&
     constellationVisibleCount>0 && constellationVisibleCount<=100 &&
     constellationStyle()!=='quiet' && d.arrowMotion!=='reduce' &&
     (d.arrowMotion==='full' || !matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -494,18 +503,20 @@ function buildConstellationLayout(items, relationships) {
   const result=new Map(),weights=new Map();
   function weight(id){if(weights.has(id))return weights.get(id);const w=Math.max(1,(children.get(id)||[]).reduce((sum,c)=>sum+weight(c),0));weights.set(id,w);return w;}
   const tau=Math.PI*2;
-  // All branches fan around their actual ancestor. The first workspace is close
-  // to My Field; its categories get a full turn rather than a narrow wedge.
-  function radius(depth){return depth===1?92:depth===2?206:206+(depth-2)*142;}
+  function radius(depth){return depth===1?85:depth===2?220:220+(depth-2)*130;}
   function fan(ids,start,span,depth){
     if(!ids.length)return;
-    const weighted=ids.map(id=>Math.pow(weight(id),.56)+.7);
+    const weighted=ids.map(id=>Math.pow(weight(id),.38)+1.2);
     const total=weighted.reduce((a,b)=>a+b,0);
     let cursor=start;
     for(let i=0;i<ids.length;i++){
       const id=ids[i],sector=span*weighted[i]/total;
-      const angle=cursor+sector/2,r=radius(depth);
-      result.set(id,{x:Math.cos(angle)*r,y:Math.sin(angle)*r,depth,angle});
+      const seed=constellationSeed(id), seed2=constellationSeed(id+':depth');
+      const singleWorkspace=depth===1&&ids.length===1&&span>tau-.2;
+      const angle=singleWorkspace?Math.PI*.17:cursor+sector/2+(seed-.5)*Math.min(.23,sector*.24);
+      const r=radius(depth)*(singleWorkspace?1:.83+seed*.32);
+      const z=singleWorkspace?-36:(seed2-.5)*Math.min(190,r*.7);
+      result.set(id,{x:Math.cos(angle)*r,y:Math.sin(angle)*r,z,depth,angle});
       const next=children.get(id)||[];
       // Keep a full-circle fan for a single top-level workspace.
       const full=ids.length===1&&span>tau-.2;
@@ -514,7 +525,7 @@ function buildConstellationLayout(items, relationships) {
     }
   }
   if(root){
-    result.set(root.id,{x:0,y:0,depth:0,angle:0});
+    result.set(root.id,{x:0,y:0,z:0,depth:0,angle:0});
     const top=children.get(root.id)||[];
     if(forest.length){
       // Unattached visible results are arranged in their own sector, but never
@@ -522,7 +533,7 @@ function buildConstellationLayout(items, relationships) {
       const span=top.length?tau*.77:0;
       fan(top,-Math.PI/2-span/2,span,1);
       fan(forest,-Math.PI/2+span/2,tau-span,1);
-    }else fan(top,-Math.PI*1.5,tau,1);
+    }else fan(top,-Math.PI*.98,tau,1);
   }else fan(forest,-Math.PI/2,tau,1);
   return {positions:result,parents,rootId:root?.id||null};
 }
@@ -534,9 +545,49 @@ function prepareConstellation(items) {
   constellationKey=key;
   const layout=buildConstellationLayout(items,edges);
   constellationLayout=layout.positions;constellationParents=layout.parents;constellationRootId=layout.rootId;
+  for(const id of constellationPose.keys())if(!constellationLayout.has(id))constellationPose.delete(id);
 }
 function constellationPosition(n) {
-  return constellationEnabled && !n._atlasProjected ? (constellationLayout.get(n.id)||n) : n;
+  return constellationEnabled && !n._atlasProjected ? (constellationPose.get(n.id)||constellationLayout.get(n.id)||n) : n;
+}
+function projectConstellationPoint(p,yaw,stretch){
+  const z=p.z||0, c=Math.cos(yaw),s=Math.sin(yaw), pitch=.14;
+  const x=p.x*c+z*s, depth=-p.x*s+z*c;
+  const y=p.y*Math.cos(pitch)-depth*Math.sin(pitch);
+  const d=p.y*Math.sin(pitch)+depth*Math.cos(pitch);
+  const k=1100/Math.max(650,1100-d);
+  return {x:x*k*stretch,y:y*k,depth:d,perspective:k};
+}
+function updateConstellationPose(now,items){
+  const dt=constellationTick?Math.min(.065,Math.max(0,(now-constellationTick)/1000)):0;
+  constellationTick=now;
+  const moving=constellationMotion();
+  // A slow 3D sweep rather than chasing targets around a complete revolution.
+  // Freeze yaw while pointing near a node, selecting, dragging, or revealing.
+  const near=constellationPointer&&[...constellationScreenNodes.values()].some(p=>Math.hypot(p.x-constellationPointer.x,p.y-constellationPointer.y)<32);
+  if(moving&&!near&&!state.hovered&&!state.selected&&!state.dragging&&!state.animation)constellationYaw+=dt*(constellationStyle()==='pulse'?.19:.11);
+  const yaw=moving?Math.sin(constellationYaw)*.65:0;
+  const reach=constellationStyle()==='pulse'?120:100;
+  const poses=new Map();
+  for(const node of items){
+    const p=constellationLayout.get(node.id);if(!p)continue;
+    const v=projectConstellationPoint(p,yaw,constellationStretch);
+    const prev=constellationPose.get(node.id);
+    let ox=prev?.ox||0,oy=prev?.oy||0;
+    if(!moving){ox=0;oy=0;}else if(!state.dragging&&!state.animation){
+      let tx=0,ty=0;
+      if(constellationPointer&&node.id!==constellationRootId&&node.id!==state.selected&&node.id!==state.hovered){
+        const bx=width/2+state.offsetX+v.x*state.scale,by=height/2+state.offsetY+v.y*state.scale;
+        const dx=bx-constellationPointer.x,dy=by-constellationPointer.y,d=Math.hypot(dx,dy);
+        // Never repel the actual target or nearby targets under the pointer.
+        if(d>36&&d<reach){const f=16*Math.sin(Math.PI*(d-36)/(reach-36));tx=dx/d*f;ty=dy/d*f;}
+      }
+      if(!near||node.id!==state.hovered){const k=1-Math.exp(-dt*10);ox+=(tx-ox)*k;oy+=(ty-oy)*k;}
+    }
+    const scale=Math.max(.035,state.scale);
+    poses.set(node.id,{...v,x:v.x+ox/scale,y:v.y+oy/scale,ox,oy});
+  }
+  constellationPose=poses;
 }
 function constellationProjected(n) {
   return {...n,...constellationPosition(n),_atlasProjected:true};
@@ -742,6 +793,7 @@ function render(now = performance.now()) {
   prepareConstellation(currentlyVisible);
   if(constellationEnabled){
     constellationBounds=constellationViewport();
+    updateConstellationPose(now,currentlyVisible);
     const b=constellationBounds;ctx.save();ctx.beginPath();ctx.rect(b.left,b.top,Math.max(0,b.right-b.left),Math.max(0,b.bottom-b.top));ctx.clip();
   }else drawBackdrop();
   renderKnowledgeList();
@@ -750,6 +802,7 @@ function render(now = performance.now()) {
   const neighborhood = selectedNeighborhood();
   const focusId = state.selected || state.hovered;
   const labelIds = computeLabelIds(currentlyVisible, neighborhood);
+  if(constellationEnabled)constellationScreenNodes=new Map();
 
   for (const edge of edges) {
     if (!visible.has(edge.a) || !visible.has(edge.b)) continue;
@@ -772,7 +825,7 @@ function render(now = performance.now()) {
     ctx.lineWidth = selectedEdge ? (constellationEnabled?2:1.4) : .65;
     ctx.setLineDash(isSemanticEdge(edge)?[4,5]:style==='technical'?[1,4]:style==='quiet'?[3,5]:style==='pulse'&&!selectedEdge?[9,5]:[]);
     const opacity = (selectedEdge ? .6 : dimmed ? .035 : .09 + edge.strength * .08) * edgeProgress;
-    if(constellationEnabled){ctx.strokeStyle=selectedEdge?constellationPalette().primary:constellationPalette().secondary;ctx.globalAlpha=selectedEdge?.9:dimmed?.10:.38;}else ctx.strokeStyle = selectedEdge ? colors.edgeSelected : `rgba(${colors.edge[0]},${colors.edge[1]},${colors.edge[2]},${opacity})`;
+    if(constellationEnabled){ctx.strokeStyle=selectedEdge?constellationPalette().primary:constellationPalette().secondary;ctx.globalAlpha=selectedEdge?.9:dimmed?.10:Math.max(.23,Math.min(.60,((aState.perspective||1)+(bState.perspective||1))*.22));}else ctx.strokeStyle = selectedEdge ? colors.edgeSelected : `rgba(${colors.edge[0]},${colors.edge[1]},${colors.edge[2]},${opacity})`;
     ctx.stroke();
     ctx.setLineDash([]);
     if(constellationEnabled&&selectedEdge&&constellationMotion()&&style!=='technical'){
@@ -784,9 +837,11 @@ function render(now = performance.now()) {
     ctx.globalAlpha=1;
   }
 
-  for (const node of currentlyVisible) {
+  const drawOrder=constellationEnabled?currentlyVisible.slice().sort((a,b)=>(constellationPosition(a).depth||0)-(constellationPosition(b).depth||0)):currentlyVisible;
+  for (const node of drawOrder) {
     const visual = animatedNodeState(node, now);
     if (visual.alpha <= 0) continue;
+    if(constellationEnabled)constellationScreenNodes.set(node.id,{...worldToScreen(visual),alpha:visual.alpha});
     drawNode(node, !(state.selected || state.hovered) || neighborhood.has(node.id), visual, labelIds.has(node.id), visibilityContext);
   }
 
@@ -889,14 +944,14 @@ const previewImageCache = new Map();
 function drawNode(node, inFocus = true, visual = node, showLabel = false, visibilityContext = null) {
   const p = worldToScreen(visual);
   const rootNode=constellationEnabled&&node.id===constellationRootId;
-  const r = (rootNode?15:nodeRadius(node)) * Math.max(.8, Math.min(1.18,state.scale)) * (visual.scaleFactor ?? 1);
+  const r = (rootNode?16:nodeRadius(node)) * (constellationEnabled?Math.max(.72,Math.min(1.3,visual.perspective||1)):Math.max(.8, Math.min(1.18,state.scale))) * (visual.scaleFactor ?? 1);
   const childCount = visibilityContext?.childrenByParent.get(node.id)?.length || 0;
   const selected = state.selected === node.id;
   const hovered = state.hovered === node.id;
   const project = (node.type === 'project' || node.type === 'collection');
   const colors = graphTheme();
   const nodeColor = constellationEnabled?(project?constellationPalette().primary:constellationPalette().secondary):palette()[node.type] || (isDarkTheme() ? '#bdbdc4' : '#55555c');
-  const focusAlpha = selected ? 1 : !inFocus ? .16 : project ? .96 : hovered ? 1 : .86;
+  const focusAlpha = selected ? 1 : !inFocus ? .19 : project ? .98 : hovered ? 1 : constellationEnabled?Math.max(.55,Math.min(.98,(visual.perspective||1)*.82)):.86;
   const alpha = focusAlpha * (visual.alpha ?? 1);
 
   if (selected || hovered || (state.scale > 1.35 && node.recent >= 9)) {
@@ -1122,7 +1177,8 @@ function hitTest(x,y) {
   let nearest=null, best=Infinity;
   for (const node of visible) {
     const visual=animatedNodeState(node,performance.now());if(visual.alpha<.35)continue;
-    const p = worldToScreen(visual);
+    const p = constellationEnabled?constellationScreenNodes.get(node.id):worldToScreen(visual);
+    if(!p||p.alpha<.35)continue;
     const r = Math.max(15,(constellationEnabled&&node.id===constellationRootId?15:nodeRadius(node)) + 8);
     const distance=(x-p.x)**2+(y-p.y)**2;
     if(distance<=r*r&&distance<best){nearest=node;best=distance;}
@@ -1205,13 +1261,13 @@ function selectNode(id) {
       <div class="inspector-section">
         <div class="inspector-section-head">
           <p class="section-label">CONTENTS · ${contents.length}</p>
-          ${largeGroup ? `<span class="section-note">${mapExpanded ? `showing ${Math.min(GROUP_PREVIEW_LIMIT, contents.length)} on map` : 'collapsed on map'}</span>` : ''}
+          ${largeGroup ? `<span class="section-note">${mapExpanded ? `showing ${Math.min(GROUP_PREVIEW_LIMIT, contents.length)} on map` : constellationEnabled ? `previewing ${Math.min(8,contents.length)} on map` : 'collapsed on map'}</span>` : ''}
         </div>
         <div class="related-list compact-content-list">
           ${contentPreview.map(child => `<button class="related-item" data-node="${child.id}"><strong>${escapeHtml(child.title)}</strong><span>${escapeHtml(labels[child.type] || child.type)} · ${escapeHtml(child.source || 'Atlas')}</span></button>`).join('')}
         </div>
         ${contents.length > INSPECTOR_CONTENT_LIMIT ? `<p class="content-overflow-note">+${contents.length - INSPECTOR_CONTENT_LIMIT} more items. Use search to jump directly to one.</p>` : ''}
-        ${largeGroup ? `<button class="group-map-toggle" type="button" data-toggle-group="${node.id}">${mapExpanded ? 'Hide map preview' : `Show ${Math.min(GROUP_PREVIEW_LIMIT, contents.length)} on map`}</button>` : ''}
+        ${largeGroup ? `<button class="group-map-toggle" type="button" data-toggle-group="${node.id}">${mapExpanded ? (constellationEnabled?'Reduce map preview':'Hide map preview') : `Show ${Math.min(GROUP_PREVIEW_LIMIT, contents.length)} on map`}</button>` : ''}
       </div>
     ` : ''}
 
@@ -1255,7 +1311,12 @@ function selectNode(id) {
       state.expandedGroups.add(id);
     }
     selectNode(id);
-    fitGraph();
+    if(constellationEnabled&&state.expandedGroups.has(id)){
+      const children=directChildren(id);const plan={};
+      children.filter(n=>isVisible(n)).forEach((n,i)=>{plan[n.id]={fromId:id,delay:i*25,duration:450};});
+      startRevealAnimation({mode:'constellation-expand',duration:800,nodes:plan});
+    }
+    updateStats();fitGraph();
   });
   inspector.querySelectorAll('[data-delete-node]').forEach(btn => btn.addEventListener('click', () => {
     const idToDelete = btn.dataset.deleteNode;
@@ -1393,12 +1454,14 @@ function fitGraph() {
   prepareConstellation(visible);
   if(constellationEnabled){
     const b=constellationViewport();constellationBounds=b;
-    const points=visible.map(constellationPosition);
+    constellationStretch=Math.max(1,Math.min(1.95,(b.right-b.left)/Math.max(100,b.bottom-b.top)*.83));
+    const raw=visible.map(n=>constellationLayout.get(n.id)||n);
+    const points=[-.65,0,.65].flatMap(yaw=>raw.map(p=>projectConstellationPoint(p,yaw,constellationStretch)));
     const minX=Math.min(...points.map(p=>p.x)),maxX=Math.max(...points.map(p=>p.x));
     const minY=Math.min(...points.map(p=>p.y)),maxY=Math.max(...points.map(p=>p.y));
     const cx=constellationRootId?0:(minX+maxX)/2,cy=constellationRootId?0:(minY+maxY)/2;
     const dx=Math.max(70,Math.abs(minX-cx),Math.abs(maxX-cx)),dy=Math.max(70,Math.abs(minY-cy),Math.abs(maxY-cy));
-    const px=Math.min(80,(b.right-b.left)*.14),py=Math.min(38,(b.bottom-b.top)*.12);
+    const px=Math.min(68,(b.right-b.left)*.12),py=Math.min(35,(b.bottom-b.top)*.10);
     state.scale=Math.max(.035,Math.min(2.4,((b.right-b.left)/2-px)/dx,((b.bottom-b.top)/2-py)/dy));
     state.offsetX=(b.left+b.right)/2-width/2-cx*state.scale;
     state.offsetY=(b.top+b.bottom)/2-height/2-cy*state.scale;
